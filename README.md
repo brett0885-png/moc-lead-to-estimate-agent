@@ -56,8 +56,33 @@ human. Pricing gaps are named, never invented.
 
 ## Status
 
-In-window build in progress. Spine first (inbox decision, approval
-queue, four-state verification), estimate as context, small local
-model, local-first stack. Run instructions and measured results will
-be added in-window as they are verified; nothing unverified is claimed
-here.
+First working spine slice built and tested in-window on December 11,
+2026: synthetic inbox with rule-explained decisions (reply suppression
+featured first, do-not-contact hard stop, stop-contacting escalation,
+won/lost/dead, needs-info, out-of-scope, judge-supplied input), the
+four-state approval queue (approve / deny / deny-with-reason / timeout
+auto-deny), sandbox SQLite mail + job stores with an independent
+read-only verifier, and labeled estimate context for the synthetic
+S-1 geometry with gaps named. 15 unit tests pass. Synthetic intake/qualification (missing facts refused, identity fields not accepted), synthetic insurance scope-audit flags (priced: nothing), and traceable estimate CSV context are also in. Not yet done: the
+scored full-inbox run, demo video, and any live judge URL — no accuracy
+number is claimed: the frozen labels were derived under a superseded
+cadence, so a run against them would be divergence, not accuracy, and
+minutes-saved is dropped. Labels are rule-derived and disclosed as such.
+
+The deterministic rule engine is the decision authority. A small local
+model is optional and prose-only: set `SPINE_OLLAMA_MODEL=qwen2.5:0.5b`
+(and optionally `SPINE_OLLAMA_PORT`, default 11434, localhost only)
+to have local Ollama rephrase drafts. Without it, exact templates are
+used. Determinism is claimed for policy and states, not model prose.
+
+## Run (Python 3.10+, standard library only)
+
+```sh
+python3 -m unittest discover -s tests -v   # tests, no model required
+python3 app.py demo                        # headless end-to-end pass
+python3 app.py serve                       # web UI, http://127.0.0.1:8788
+```
+
+The server binds localhost only. Execution writes local sandbox SQLite
+stores (`SPINE_DATA_DIR`, default `.sandbox/`); there is no real send
+path in the code at all.
