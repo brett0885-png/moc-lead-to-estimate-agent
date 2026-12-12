@@ -80,6 +80,15 @@ class LoopCloses(unittest.TestCase):
             del d
             import gc; gc.collect()
 
+    def test_deny_redraft_is_short_template_whatever_the_reason(self):
+        from spine.actions import deny_with_reason
+        from spine.drafts import template_draft
+        d = app.Demo(tempfile.mkdtemp())
+        a = s1(d)
+        c = deny_with_reason(a, "mention the warranty")
+        self.assertEqual(c.body, template_draft("S-1", a.touch, False, short=True))
+        self.assertEqual(a.denial_reason, "mention the warranty")
+
     def test_host_defaults_localhost_and_spine_host_opts_in(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SPINE_HOST", None)

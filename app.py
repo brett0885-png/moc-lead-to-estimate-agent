@@ -241,7 +241,7 @@ def run_demo(directory=None):
                                  action_id="A-DEMO-S-4-CORRECTED")
     d.actions[corrected.id] = corrected
     d._proposed[corrected.id] = "FOLLOW_UP_DUE"
-    out += ["", f"S-4 {s4.state} with reason {s4.denial_reason!r}; corrected "
+    out += ["", f"S-4 {s4.state} with reason {s4.denial_reason!r}; short-template re-"
             f"draft re-enters at {corrected.state} (parent {corrected.parent_id}):",
             corrected.body, "", "== Judge-supplied input, same rules =="]
     for _label, text, status, mode in JUDGE_SAMPLES:

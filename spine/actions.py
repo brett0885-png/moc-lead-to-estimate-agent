@@ -2,7 +2,7 @@
 
 PROPOSED -> APPROVED -> EXECUTED -> INDEPENDENTLY VERIFIED.
 Approval outcomes: approve, deny, deny-with-reason (the reason returns
-to the proposer; a corrected draft re-enters at PROPOSED). An unanswered
+to the proposer; a short-template re-draft re-enters at PROPOSED). An unanswered
 approval auto-denies on timeout -- never a pending yes. The fourth state
 is reachable only through verifier.verify() reading the receiving
 stores; this module cannot assert it on its own.
@@ -88,14 +88,14 @@ def propose(thread, decision, timeout_seconds=86400, action_id=None):
 
 
 def deny_with_reason(action, reason, offer=False, action_id=None):
-    """Deny, return the reason to the proposer, re-enter corrected."""
+    """Deny, record the reason, re-enter a short-template re-draft."""
     if not reason or not reason.strip():
         raise ValueError("deny-with-reason needs a reason")
     action.deny(reason.strip())
-    short = any(w in reason.lower() for w in ("short", "long", "brief", "trim"))
-    body, source = make_draft(action.thread_id, action.touch, offer, short=short)
-    if body == action.body:  # a correction must visibly change something
-        body, source = make_draft(action.thread_id, action.touch, offer, short=True)
+    # Honest limit, stated in the UI and README: the reason is recorded
+    # and returned, but the re-draft is always the short template,
+    # whatever the reason says. No wording change is pretended.
+    body, source = make_draft(action.thread_id, action.touch, offer, short=True)
     extra = {"id": action_id} if action_id else {}
     corrected = Action(action.thread_id, action.touch, body, source,
                        parent_id=action.id, **extra)
