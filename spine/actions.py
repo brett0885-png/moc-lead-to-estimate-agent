@@ -32,6 +32,7 @@ class Action:
     parent_id: str | None = None
     denial_reason: str | None = None
     verification: dict | None = None
+    note: str | None = None  # e.g. a simulated lost delivery, shown on the card
 
     def __post_init__(self):
         self.history.append(PROPOSED)

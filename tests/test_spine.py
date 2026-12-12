@@ -1,5 +1,6 @@
 """In-window tests. Run: python3 -m unittest discover -s tests -v"""
 import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import unittest
@@ -78,7 +79,7 @@ class States(unittest.TestCase):
 
     def test_verification_failure_stays_at_true_state(self):
         self.a.approve(); self.a.execute(self.box)
-        with sqlite3.connect(self.box.mail_path) as c:  # receiving store loses it
+        with closing(sqlite3.connect(self.box.mail_path)) as c, c:  # receiving store loses it
             c.execute("DELETE FROM mail WHERE action_id=?", (self.a.id,))
         self.assertFalse(self.a.verify(self.box)["ok"])
         self.assertEqual(self.a.state, "EXECUTED")  # never called done

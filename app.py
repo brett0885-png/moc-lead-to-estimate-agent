@@ -14,14 +14,15 @@ import sys
 import tempfile
 import threading
 from collections import Counter
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from spine.actions import DENIED, VERIFIED, deny_with_reason, propose
+from spine.actions import DENIED, EXECUTED, VERIFIED, deny_with_reason, propose
 from spine.data import synthetic_inbox
 from spine.estimate import estimate_s1
-from spine.policy import decide, judge_thread
+from spine.policy import decide, interval_hours, judge_thread
 from spine.reader import read_message
 from spine.stores import Sandbox
 from spine.audit import audit_s2, estimate_csv
@@ -37,7 +38,8 @@ VERBS = {"PROPOSED": (("approve", "Approve exact wording"),
                       ("deny", "Deny"),
                       ("deny_reason", "Deny with reason (type it first)")),
          "APPROVED": (("execute", "Execute in sandbox"),),
-         "EXECUTED": (("verify", "Verify by independent read-back"),)}
+         "EXECUTED": (("verify", "Verify by independent read-back"),
+                      ("lose_delivery", "Simulate a lost delivery"))}
 # (label, text, status, mode). Text is the customer's latest message
 # unless the sample explicitly simulates no reply.
 JUDGE_SAMPLES = (
@@ -47,6 +49,7 @@ JUDGE_SAMPLES = (
     ("Spam", "Cheap SEO backlinks for your site", "open", "message"),
     ("Brand-new lead", "Roof estimate question", "new", "message"),
     ("Do not contact", "Do not contact me about the roof again", "open", "message"),
+    ("Quiet lead, no reply", "", "open", "no_reply"),
 )
 
 
@@ -59,6 +62,8 @@ class Demo:
         self.judge_result = None
         self.intake_result = None
         self.error = None
+        self._proposed = {}  # action id -> outcome when it was proposed
+        self._judge_n = 0
         for t in self.inbox:
             self.sandbox.seed_job(t.id, t.status, t.touches_sent)
         for tid in ("S-1", "S-4"):  # queue: one to approve, one to deny
@@ -67,9 +72,64 @@ class Demo:
             # fresh sandbox, so its output is byte-identical between runs.
             # The server keeps random ids: its sandbox persists, and a
             # reused id would collide with a row already in mail.db.
-            a = propose(t, decide(t),
+            self._queue(t, decide(t),
                         action_id=f"A-DEMO-{tid}" if deterministic_ids else None)
-            self.actions[a.id] = a
+
+    def _queue(self, thread, decision, action_id=None):
+        a = propose(thread, decision, action_id=action_id)
+        self.actions[a.id] = a
+        self._proposed[a.id] = decision.outcome
+        return a
+
+    def inbox_view(self):
+        """Inbox rows read from the job store, not just the seed list.
+
+        A row flips only when the store's last action is one that reached
+        INDEPENDENTLY VERIFIED: touches come from jobs.db and the cadence
+        clock restarts at that verified send. Executed-but-unverified is
+        shown as exactly that, never as done.
+        """
+        jobs = self.sandbox.jobs()
+        view = []
+        for t in self.inbox:
+            row = jobs.get(t.id, {})
+            last = self.actions.get(row.get("last_action_id"))
+            if last is not None and last.state == VERIFIED:
+                eff = replace(t, touches_sent=row["touches_sent"],
+                              hours_since_last_event=0.0)
+                dec = decide(eff)
+                note = (f"touch {dec.next_touch} due in "
+                        f"{interval_hours(dec.next_touch)}h (read from job "
+                        f"store: touches_sent={row['touches_sent']}, "
+                        f"last_action_id={row['last_action_id']})")
+            else:
+                eff, dec = t, decide(t)
+                note = f"job store: touches_sent={row.get('touches_sent')}"
+                if last is not None and last.state == EXECUTED:
+                    note += (" -- executed, not yet verified; this row "
+                             "flips only after the read-back")
+            view.append((eff, dec, note))
+        return view
+
+    def judge(self, text, status="open", mode="message"):
+        """One judge case. A due no-reply thread is queued for real."""
+        if mode == "no_reply":
+            self._judge_n += 1
+            tid = f"JUDGE-{self._judge_n}"
+            t = judge_thread(text, mode=mode, thread_id=tid)
+            self.sandbox.seed_job(t.id, t.status, t.touches_sent)
+            dec = decide(t)
+            a = self._queue(t, dec)
+            shown = text or "(no reply yet, 30h since our last touch)"
+            self.judge_result = (
+                shown, dec, None,
+                f"Draft queued below as {tid} touch {a.touch} at "
+                "PROPOSED -- approve, execute and verify it in the queue.")
+        else:
+            reading = read_message(text)
+            t = judge_thread(text, status=status, mode=mode, reading=reading)
+            self.judge_result = (t.message, decide(t), reading, "")
+        return self.judge_result
 
     def reset(self):
         """Fresh sandbox + fresh queue, so a judge can start over in-page."""
@@ -99,10 +159,19 @@ class Demo:
             offer = decide(t).offer_applies if t else a.touch >= 4
             c = deny_with_reason(a, reason, offer=offer)
             self.actions[c.id] = c
+            self._proposed[c.id] = self._proposed.get(a.id, "FOLLOW_UP_DUE")
         elif verb == "execute":
             a.execute(self.sandbox)
         elif verb == "verify":
             a.verify(self.sandbox)
+        elif verb == "lose_delivery":
+            if a.state != EXECUTED:
+                raise ValueError("a delivery can only be lost after execute")
+            gone = self.sandbox.simulate_lost_delivery(a.id)
+            a.verification = None
+            a.note = ("Simulated lost delivery: the sandbox mail row was "
+                      f"deleted ({gone} row). Now verify -- it should "
+                      "refuse to call this done.")
         else:
             raise ValueError(f"unknown action {verb!r}")
 
@@ -114,14 +183,16 @@ def verified_counts(d: Demo) -> dict:
     cadence, so a score against them would be divergence, not accuracy
     (see README). Nothing here is typed in by hand.
     """
-    outcomes = {t.id: decide(t).outcome for t in d.inbox}
+    outcomes = {t.id: dec.outcome for t, dec, _n in d.inbox_view()}
     return {
         "synthetic_threads": len(d.inbox),
         "outcomes": dict(sorted(Counter(outcomes.values()).items())),
         "follow_up_due": sum(o == "FOLLOW_UP_DUE" for o in outcomes.values()),
         "drafts_in_queue": len(d.actions),
+        # Judged when proposed: a verified send makes its own row
+        # NOT_DUE afterwards, which is the loop closing, not a bad draft.
         "drafts_for_threads_not_due": sum(
-            outcomes.get(a.thread_id) != "FOLLOW_UP_DUE"
+            d._proposed.get(a.id, outcomes.get(a.thread_id)) != "FOLLOW_UP_DUE"
             for a in d.actions.values()),
         "independently_verified": sum(a.state == VERIFIED
                                       for a in d.actions.values()),
@@ -135,7 +206,7 @@ def _counts_text(d: Demo) -> str:
     return (f"{c['synthetic_threads']} synthetic threads -> "
             + ", ".join(f"{k} x{v}" for k, v in c["outcomes"].items())
             + f". Drafts in queue: {c['drafts_in_queue']} "
-              f"({c['drafts_for_threads_not_due']} for threads not due). "
+              f"({c['drafts_for_threads_not_due']} proposed for threads not due). "
               f"Independently verified: {c['independently_verified']}. "
               f"Denied: {c['denied']}. Real sends: {c['real_sends']} "
               "(no send path exists). Counts only -- no accuracy number "
@@ -161,11 +232,15 @@ def run_demo(directory=None):
     out += ["", f"S-1 trail: {' -> '.join(s1.history)}",
             f"Independent read-back: ok={result['ok']} ({result['reason']})",
             f"  mail store row: {result['mail']}",
-            f"  job store row:  {result['job']}"]
+            f"  job store row:  {result['job']}",
+            "  inbox row after verify: " + next(
+                f"{t.id} {dec.outcome} -- {note}"
+                for t, dec, note in d.inbox_view() if t.id == "S-1")]
     s4 = next(a for a in d.actions.values() if a.thread_id == "S-4")
     corrected = deny_with_reason(s4, "too long -- make it short", offer=True,
                                  action_id="A-DEMO-S-4-CORRECTED")
     d.actions[corrected.id] = corrected
+    d._proposed[corrected.id] = "FOLLOW_UP_DUE"
     out += ["", f"S-4 {s4.state} with reason {s4.denial_reason!r}; corrected "
             f"draft re-enters at {corrected.state} (parent {corrected.parent_id}):",
             corrected.body, "", "== Judge-supplied input, same rules =="]
@@ -175,7 +250,8 @@ def run_demo(directory=None):
                                   reading=reading))
         read = (f"read as {reading.intent} (evidence {reading.evidence!r}, "
                 f"{reading.source}) -> " if reading else "")
-        out.append(f"Judge input {text!r} {read}{dec.outcome}: {dec.rule}")
+        shown = text or "(simulate: no reply yet, 30h since our last touch)"
+        out.append(f"Judge input {shown!r} {read}{dec.outcome}: {dec.rule}")
     e = estimate_s1()
     out += ["", f"== Estimate CONTEXT, {e['lead']} ==", e["basis"]]
     out += [f"  {l['item']}: {l['qty']} {l['unit']} x ${l['unit_price']} = ${l['amount']:,}"
@@ -202,8 +278,9 @@ def page(d: Demo) -> str:
     d.refresh_timeouts()
     e = html.escape
     rows = "".join(
-        f"<tr><td>{e(t.id)}</td><td>{e(t.summary)}</td><td><b>{e(decide(t).outcome)}"
-        f"</b><br>{e(decide(t).rule)}</td></tr>" for t in d.inbox)
+        f"<tr><td>{e(t.id)}</td><td>{e(t.summary)}</td><td><b>{e(dec.outcome)}"
+        f"</b><br>{e(dec.rule)}<br><i>{e(note)}</i></td></tr>"
+        for t, dec, note in d.inbox_view())
     cards = ""
     for a in d.actions.values():
         verbs = VERBS.get(a.state, ())
@@ -214,13 +291,18 @@ def page(d: Demo) -> str:
         form = (f'<form method="post" action="/act"><input type="hidden" name="id" '
                 f'value="{e(a.id)}">{reason}{buttons}</form>' if verbs else
                 "<p><i>Terminal state -- no further moves. Reset below to run it again.</i></p>")
-        ver = (f"<p>Read-back: ok={a.verification['ok']} -- "
+        failed = ("" if not a.verification or a.verification["ok"] else
+                  "<p><b>Verification failed -- not done. This stays "
+                  "EXECUTED and is returned to the owner.</b></p>")
+        ver = failed + (f"<p>Read-back: ok={a.verification['ok']} -- "
                f"{e(str(a.verification['reason']))}<br>mail: {e(str(a.verification['mail']))}"
                f"<br>job: {e(str(a.verification['job']))}</p>") if a.verification else ""
         cards += (f"<section><h3>{e(a.thread_id)} touch {a.touch} -- {e(a.state)}</h3>"
                   f"<p>Trail: {e(' -> '.join(a.history))}"
                   f"{'<br>Denial reason: ' + e(a.denial_reason) if a.denial_reason else ''}</p>"
-                  f"<pre>{e(a.body)}</pre>{ver}{form}</section>")
+                  f"<pre>{e(a.body)}</pre>"
+                  f"{'<p><i>' + e(a.note) + '</i></p>' if a.note else ''}"
+                  f"{ver}{form}</section>")
     est = estimate_s1()
     lines = "".join(f"<li>{e(l['item'])}: {l['qty']} {l['unit']} x ${l['unit_price']} "
                     f"= ${l['amount']:,}</li>" for l in est["lines"])
@@ -233,14 +315,15 @@ def page(d: Demo) -> str:
         for label, text, status, mode in JUDGE_SAMPLES)
     judge = ""
     if d.judge_result:
-        text, dec, reading = (*d.judge_result, None)[:3]
+        text, dec, reading, extra = (*d.judge_result, None, "")[:4]
         read = ""
         if reading is not None:
             read = (f"<br>Read as <b>{e(reading.intent)}</b> -- evidence "
                     f"&quot;{e(reading.evidence)}&quot; ({e(reading.source)})"
                     + (f"<br>{e(reading.note)}" if reading.note else ""))
         judge = (f"<p>Judge input: {e(text)}{read}<br><b>{e(dec.outcome)}</b> -- "
-                 f"{e(dec.rule)}</p>")
+                 f"{e(dec.rule)}"
+                 f"{'<br><b>' + e(extra) + '</b>' if extra else ''}</p>")
     return f"""<!doctype html><meta charset=utf-8><title>MOC agent spine</title>
 <style>body{{font-family:system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem;line-height:1.45}}
 table{{border-collapse:collapse}}td{{border:1px solid #999;padding:.4rem;vertical-align:top}}
@@ -256,10 +339,14 @@ rephrase draft prose; rules decide who gets contacted. Draft template wording is
 suppression stops automation even though a follow-up was due.</li>
 <li><a href="#queue">Approval queue</a>: approve S-1's exact wording, execute it
 in the sandbox, then verify. "Done" appears only after a separate read-only
-step reads the receiving SQLite stores back.</li>
-<li>Deny S-4 <i>with a reason</i> (try "too long"): the corrected draft re-enters
-at PROPOSED, never pre-approved.</li>
-<li><a href="#judge">Judge case</a>: one click per sample, or type your own.</li>
+step reads the receiving SQLite stores back. Watch the S-1 inbox row flip to
+NOT_DUE, touch 3 due in 48h, read from the job store. Then reset, run it again
+and click "Simulate a lost delivery" before verify: it refuses to say done.</li>
+<li>Deny S-4 <i>with a reason</i> (try "too long"): a re-draft (the short template,
+whatever the reason) re-enters at PROPOSED, never pre-approved.</li>
+<li><a href="#judge">Judge case</a>: type any customer reply -- it is read,
+the evidence quoted, and automation stops. Or simulate no reply and take that
+draft through approve, execute and verify yourself.</li>
 <li><a href="#estimate">Estimate context</a>: every line traced, the -40.4% gap
 against the all-in anchor flagged, nothing invented to close it.</li></ol>
 <form method="post" action="/reset"><button>Reset the demo (fresh sandbox)</button></form>
@@ -314,11 +401,12 @@ names what it still needs. Example that qualifies: architectural shingles, 32,
 <button>Qualify</button></form>"""
 
 
-def create_server(port=8788, directory=None):
+def create_server(port=8788, directory=None, host=None):
     d = Demo(directory or os.environ.get("SPINE_DATA_DIR", ".sandbox"))
     lock = threading.Lock()  # threaded server, one demo state: serialize it
 
     class H(BaseHTTPRequestHandler):
+        timeout = 10  # one stalled visitor cannot hold the page
         def _send(self, body, code=200, ctype="text/html; charset=utf-8", extra=()):
             data = body.encode()
             self.send_response(code)
@@ -386,12 +474,7 @@ def create_server(port=8788, directory=None):
                     if mode == "message" and not text:
                         raise ValueError("type the customer's message first, "
                                          "or use a sample")
-                    reading = read_message(text) if mode == "message" else None
-                    t = judge_thread(text, status=form.get("status", "open"),
-                                     mode=mode, reading=reading)
-                    shown = t.message or ("(no reply yet, 30h since our "
-                                          "last touch)")
-                    d.judge_result = (shown, decide(t), reading)
+                    d.judge(text, status=form.get("status", "open"), mode=mode)
                 else:
                     d.intake_result = qualify(form)
             except (ValueError, sqlite3.Error) as exc:  # shown, not hidden
@@ -405,12 +488,18 @@ def create_server(port=8788, directory=None):
         def log_message(self, *a):
             pass
 
-    return ThreadingHTTPServer(("127.0.0.1", port), H), d
+    # Localhost by default. SPINE_HOST is an explicit opt-in for a
+    # host that must bind wider; the demo is synthetic either way.
+    host = host or os.environ.get("SPINE_HOST", "127.0.0.1")
+    return ThreadingHTTPServer((host, port), H), d
 
 
 def serve(port=8788):
     server, _d = create_server(port)
-    print(f"http://127.0.0.1:{port}  (localhost only; Ctrl-C to stop)")
+    host = server.server_address[0]
+    print(f"http://{host}:{port}  "
+          f"({'localhost only' if host == '127.0.0.1' else 'SPINE_HOST opt-in'}"
+          "; Ctrl-C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

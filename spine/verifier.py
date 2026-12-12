@@ -7,6 +7,7 @@ stores themselves say. An agent log line or a flag the agent set is
 evidence of nothing.
 """
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 
@@ -16,10 +17,10 @@ def _ro(path):
 
 def verify(mail_path, jobs_path, action_id, thread_id, expected_body, touch):
     try:
-        with _ro(mail_path) as c:
+        with closing(_ro(mail_path)) as c:
             mail = c.execute("SELECT thread_id, recipient, body, touch FROM mail "
                              "WHERE action_id=?", (action_id,)).fetchone()
-        with _ro(jobs_path) as c:
+        with closing(_ro(jobs_path)) as c:
             job = c.execute("SELECT status, touches_sent, last_action_id FROM jobs "
                             "WHERE thread_id=?", (thread_id,)).fetchone()
     except sqlite3.Error as exc:
