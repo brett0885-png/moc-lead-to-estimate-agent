@@ -1,4 +1,4 @@
-"""Judge-box fixes, in-window 2026-12-11 (outside review of 41605e5).
+"""Judge-box fixes, in-window 2026-12-11 (AI-assisted review of 41605e5).
 
 The review typed ordinary replies into the box and got FOLLOW_UP_DUE
 with the rule text "no customer reply", because reply status came only

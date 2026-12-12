@@ -23,8 +23,11 @@ python3 -m unittest discover -s tests -v   # 53 tests, no model, no network
 python3 app.py serve                       # http://127.0.0.1:8788
 ```
 
-For the model beat, start it with a local reader model instead, and check
-the label on screen says the model ran before recording that line:
+For the model beat, start it with a local reader model instead, and re-run the
+live model check first and check the label on screen says the model ran
+before recording that line (the saved Dec 11 record is in
+evidence/live-model-check-2026-12-11.md; do not quote its timing as
+tonight's run):
 
 ```sh
 SPINE_READER_MODEL=qwen2.5:7b-instruct-q4_K_M python3 app.py serve
@@ -75,8 +78,9 @@ seconds of video.
    number, job row not updated, unreadable store), unbroken control
    first — **5/5 caught**, deterministic
    (`python3 tests/test_fault_injection.py`). One live model check Dec 11
-   (local qwen2.5:7b, 3.2s) caught a paraphrase keywords labeled only as
-   a reply. No accuracy number: a reading-accuracy run needs the owner's
+   (local qwen2.5:7b, 3.08s; saved record in
+   evidence/live-model-check-2026-12-11.md) caught a paraphrase keywords
+   labeled only as a reply. No accuracy number: a reading-accuracy run needs the owner's
    own hand labels first, and if it is run, its result goes here exactly
    as it comes out, misses included.
 8. **Not built, said plainly.** No real send (no send path in the code),

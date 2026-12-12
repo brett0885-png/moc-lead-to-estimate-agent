@@ -324,12 +324,12 @@ def page(d: Demo) -> str:
         judge = (f"<p>Judge input: {e(text)}{read}<br><b>{e(dec.outcome)}</b> -- "
                  f"{e(dec.rule)}"
                  f"{'<br><b>' + e(extra) + '</b>' if extra else ''}</p>")
-    return f"""<!doctype html><meta charset=utf-8><title>MOC agent spine</title>
+    return f"""<!doctype html><meta charset=utf-8><title>Follow-Up Agent That Knows When to Stop</title>
 <style>body{{font-family:system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem;line-height:1.45}}
 table{{border-collapse:collapse}}td{{border:1px solid #999;padding:.4rem;vertical-align:top}}
 section{{border:1px solid #999;padding:1rem;margin:1rem 0}}pre{{white-space:pre-wrap}}
 .err{{border:2px solid #b00;padding:.6rem}} label{{display:block;margin:.3rem 0}}</style>
-<h1>Inbox-to-job follow-up -- four-state proof</h1>
+<h1>Follow-Up Agent That Knows When to Stop</h1>
 {f'<p class="err"><b>{e(d.error)}</b></p>' if d.error else ""}
 <p>Synthetic sandbox only. Nothing sends to a real customer -- there is no send
 path in the code. An optional local model reads customer messages and may

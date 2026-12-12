@@ -23,7 +23,8 @@ python3 app.py serve                       # web UI, http://127.0.0.1:8788
 ```
 
 No installs, no keys, no network. The web UI opens with a numbered
-3-minute tour and a reset button, so nothing you click can wedge it.
+3-minute tour and a reset button, and Reset always puts it back
+(fresh queue and sandbox; tested).
 `python3 app.py demo` is byte-identical between runs in the default
 (no-model) configuration and always runs in a fresh sandbox. A script
 outline for walking the demo is in [DEMO.md](DEMO.md).
@@ -79,7 +80,7 @@ human. Pricing gaps are named, never invented.
 ## Status
 
 Working spine built and tested in-window on December 11, 2026, then
-fixed the same evening against two outside reviews that ran it and
+fixed the same evening against two AI-assisted reviews that ran it and
 reproduced real breakage. What the page actually does now:
 
 - **Inbox from the job store.** 11 synthetic threads with rule-explained
@@ -105,8 +106,10 @@ reproduced real breakage. What the page actually does now:
   (`model offline: keyword fallback` when none answers). Checked live
   Dec 11 against a local `qwen2.5:7b-instruct-q4_K_M`: "My
   brother-in-law is doing it over the holidays" read as
-  `chose_someone_else` in 3.2s, where keywords alone said `replied` —
-  one live check, not a benchmark. Tests use a fake model.
+  `chose_someone_else` in 3.08s, where keywords alone said `replied` —
+  one live check, not a benchmark; saved record in
+  [evidence/live-model-check-2026-12-11.md](evidence/live-model-check-2026-12-11.md)
+  (it needs a local model, so the repo alone cannot reproduce it). Tests use a fake model.
 - **Four-state queue.** Approve the exact wording / deny / deny with
   reason. The reason is recorded and returned, but the re-draft is the
   short template whatever the reason says — no wording change is

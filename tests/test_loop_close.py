@@ -1,6 +1,6 @@
 """Loop-closing, lost delivery, and hosting robustness (2026-12-11).
 
-The outside review's third finding: after S-1 reached INDEPENDENTLY
+The AI-assisted review's third finding: after S-1 reached INDEPENDENTLY
 VERIFIED the inbox row still said FOLLOW_UP_DUE, touch 2, because rows
 came from the seed list. Rows now read the job store.
 """
