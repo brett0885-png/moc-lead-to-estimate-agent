@@ -106,8 +106,8 @@ reproduced real breakage. What the page actually does now:
   (`model offline: keyword fallback` when none answers). Checked live
   Dec 11 against a local `qwen2.5:7b-instruct-q4_K_M`: "My
   brother-in-law is doing it over the holidays" read as
-  `chose_someone_else` in 3.08s, where keywords alone said `replied` —
-  one live check, not a benchmark; saved record in
+  `chose_someone_else` (3.09s in the captured re-run), where keywords alone said `replied` —
+  not a benchmark; captured record, and why earlier 3.2s/3.08s written-record timings are no longer claimed, in
   [evidence/live-model-check-2026-12-11.md](evidence/live-model-check-2026-12-11.md)
   (it needs a local model, so the repo alone cannot reproduce it). Tests use a fake model.
 - **Four-state queue.** Approve the exact wording / deny / deny with

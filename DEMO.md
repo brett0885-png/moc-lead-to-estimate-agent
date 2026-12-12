@@ -78,7 +78,7 @@ seconds of video.
    number, job row not updated, unreadable store), unbroken control
    first — **5/5 caught**, deterministic
    (`python3 tests/test_fault_injection.py`). One live model check Dec 11
-   (local qwen2.5:7b, 3.08s; saved record in
+   (local qwen2.5:7b, 3.09s in the captured re-run; record in
    evidence/live-model-check-2026-12-11.md) caught a paraphrase keywords
    labeled only as a reply. No accuracy number: a reading-accuracy run needs the owner's
    own hand labels first, and if it is run, its result goes here exactly
