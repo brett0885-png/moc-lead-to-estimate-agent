@@ -22,7 +22,7 @@ from spine.actions import DENIED, VERIFIED, deny_with_reason, propose
 from spine.data import synthetic_inbox
 from spine.estimate import estimate_s1
 from spine.policy import decide, judge_thread
-from spine.reader import keyword_read
+from spine.reader import read_message
 from spine.stores import Sandbox
 from spine.audit import audit_s2, estimate_csv
 from spine.intake import qualify
@@ -170,7 +170,7 @@ def run_demo(directory=None):
             f"draft re-enters at {corrected.state} (parent {corrected.parent_id}):",
             corrected.body, "", "== Judge-supplied input, same rules =="]
     for _label, text, status, mode in JUDGE_SAMPLES:
-        reading = keyword_read(text) if mode == "message" else None
+        reading = read_message(text) if mode == "message" else None
         dec = decide(judge_thread(text, status=status, mode=mode,
                                   reading=reading))
         read = (f"read as {reading.intent} (evidence {reading.evidence!r}, "
@@ -249,8 +249,8 @@ section{{border:1px solid #999;padding:1rem;margin:1rem 0}}pre{{white-space:pre-
 <h1>Inbox-to-job follow-up -- four-state proof</h1>
 {f'<p class="err"><b>{e(d.error)}</b></p>' if d.error else ""}
 <p>Synthetic sandbox only. Nothing sends to a real customer -- there is no send
-path in the code. Rules decide; an optional small local model may only rephrase
-prose. Draft template wording is pending the owner's final approval.</p>
+path in the code. An optional local model reads customer messages and may
+rephrase draft prose; rules decide who gets contacted. Draft template wording is pending the owner's final approval.</p>
 <h2>The 3-minute tour</h2><ol>
 <li><a href="#inbox">Inbox</a>: read S-3 first. The customer replied 2h ago, so
 suppression stops automation even though a follow-up was due.</li>
@@ -284,8 +284,10 @@ placeholder="e.g. Yes please come look at the roof Tuesday, thanks"></label>
 <p><i>Typed text is a customer message by default, so it can never come back
 "no customer reply": every reading of a real message stops automation or
 routes to a human. Only the explicit no-reply simulation can be due a
-follow-up. The keyword phrases are in spine/reader.py; the rules that decide
-are in spine/policy.py.</i></p>
+follow-up. A local model reads the message when one is configured
+(SPINE_READER_MODEL), checked against the keyword reader in spine/reader.py;
+the label above says which reader actually ran. The rules that decide are in
+spine/policy.py.</i></p>
 <h2 id="estimate">Estimate context -- {e(est['lead'])}</h2><p>{e(est['basis'])}</p><ul>{lines}</ul>
 <p>Line-only subtotal ${est['subtotal_lines_only']:,} (${est['per_sq']}/SQ).
 {e(est['anchor'])}. {e(est['cross_check'])}</p>
@@ -384,7 +386,7 @@ def create_server(port=8788, directory=None):
                     if mode == "message" and not text:
                         raise ValueError("type the customer's message first, "
                                          "or use a sample")
-                    reading = keyword_read(text) if mode == "message" else None
+                    reading = read_message(text) if mode == "message" else None
                     t = judge_thread(text, status=form.get("status", "open"),
                                      mode=mode, reading=reading)
                     shown = t.message or ("(no reply yet, 30h since our "

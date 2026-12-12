@@ -49,13 +49,13 @@ class IntakeValidation(unittest.TestCase):
 
 class DemoAndQueue(unittest.TestCase):
     def test_demo_output_is_byte_identical_and_rerunnable_in_same_dir(self):
-        with mock.patch.dict(os.environ, {"SPINE_OLLAMA_MODEL": ""}):
+        with mock.patch.dict(os.environ, {"SPINE_OLLAMA_MODEL": "", "SPINE_READER_MODEL": ""}):
             d = tempfile.mkdtemp()
             self.assertEqual(app.run_demo(d), app.run_demo(d))  # no id collision
             self.assertEqual(app.run_demo(), app.run_demo())
 
     def test_counts_are_computed_and_claim_no_accuracy(self):
-        with mock.patch.dict(os.environ, {"SPINE_OLLAMA_MODEL": ""}):
+        with mock.patch.dict(os.environ, {"SPINE_OLLAMA_MODEL": "", "SPINE_READER_MODEL": ""}):
             d = app.Demo(tempfile.mkdtemp())
             c = app.verified_counts(d)
             self.assertEqual((c["synthetic_threads"], c["follow_up_due"],
