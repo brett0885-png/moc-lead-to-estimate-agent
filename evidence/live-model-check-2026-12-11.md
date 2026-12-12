@@ -43,6 +43,17 @@ note: Readers disagreed (model: chose_someone_else, keyword: replied); the safer
 elapsed_seconds: 3.09
 ```
 
+The script that printed that capture is
+[`live_model_check.py`](live_model_check.py), added to the repo after
+the run. It was recovered from where it was saved, with two
+sanitization changes stated in its header: the hard-coded clone path
+on the owner's PC became the repository root derived from the script's
+own location, and the forced model/port became environment-overridable
+defaults with the same values. Its calls and output lines are otherwise
+the original's. With no local model it prints the reader's labeled
+keyword fallback instead; only a run on a machine with the model can
+confirm the model answer above.
+
 That is one call on one synthetic message. It shows the local model
 actually gave that answer on that machine at that time; it is not an
 accuracy or speed benchmark, and a reader-only call does not by itself
