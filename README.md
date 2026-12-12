@@ -1,10 +1,28 @@
 # MOC Lead-to-Estimate Agent
 
 A specialized roofing lead-handling agent for Agent Stack 48
-(Track 01 — Specialized AI Agents): a messy inbox becomes a
+(Track 01 — Specialized AI Agents): a synthetic inbox becomes a
 rule-explained follow-up decision, an exact draft in a human approval
 queue, and a four-state proof trail. Estimate context is labeled and
 traceable. Nothing sends to a real customer.
+
+**The model never decides who gets contacted. Rules decide, a human
+approves, a verifier proves it. The optional local model only words
+the draft.** The estimate context is line-only, not a quote.
+
+## Quick start (3 minutes, Python 3.10+, standard library only)
+
+```sh
+python3 -m unittest discover -s tests -v   # 29 tests, no model required
+python3 app.py demo                        # headless end-to-end pass
+python3 app.py serve                       # web UI, http://127.0.0.1:8788
+```
+
+No installs, no keys, no network. The web UI opens with a numbered
+3-minute tour and a reset button, so nothing you click can wedge it.
+`python3 app.py demo` is byte-identical between runs in the default
+(no-model) configuration and always runs in a fresh sandbox. A script
+outline for walking the demo is in [DEMO.md](DEMO.md).
 
 ## Build window
 
@@ -63,11 +81,67 @@ won/lost/dead, needs-info, out-of-scope, judge-supplied input), the
 four-state approval queue (approve / deny / deny-with-reason / timeout
 auto-deny), sandbox SQLite mail + job stores with an independent
 read-only verifier, and labeled estimate context for the synthetic
-S-1 geometry with gaps named. 15 unit tests pass. Synthetic intake/qualification (missing facts refused, identity fields not accepted), synthetic insurance scope-audit flags (priced: nothing), and traceable estimate CSV context are also in. Not yet done: the
+S-1 geometry with gaps named. 29 unit tests pass (15 spine + 14 judge-eye hardening). Synthetic intake/qualification (missing facts refused, identity fields not accepted), synthetic insurance scope-audit flags (priced: nothing), and traceable estimate CSV context are also in. Not yet done: the
 scored full-inbox run, demo video, and any live judge URL — no accuracy
 number is claimed: the frozen labels were derived under a superseded
 cadence, so a run against them would be divergence, not accuracy, and
 minutes-saved is dropped. Labels are rule-derived and disclosed as such.
+
+An evening judge-eye audit (Dec 11) ran the tests, the demo, and the
+server and fixed what it actually reproduced: nonsense intake facts
+(squares = "banana") no longer qualify, malformed or oversized forms
+get 400/413 instead of a dropped connection, unknown routes 404, the
+demo is deterministic, a blank denial reason is refused rather than
+invented, the queue offers only legal state moves, approval timeouts
+apply on view, and the UI gained a tour, one-click judge samples, a
+reset, and a CSV download. PDF export was deliberately not added: the
+CSV context is the honest artifact, and a polished PDF of a line-only
+subtotal would dress up a number we are flagging as incomplete.
+
+## Verified counts (computed, not typed in)
+
+`python3 app.py demo` prints these from the run itself, and the UI
+shows them live: 11 synthetic threads -> DO_NOT_CONTACT x1,
+ESCALATE_TO_HUMAN x1, FOLLOW_UP_DUE x2, NEEDS_INFO x1, NOT_DUE x1,
+OUT_OF_SCOPE x1, SUPPRESS_DEAD x1, SUPPRESS_LOST x1,
+SUPPRESS_REPLIED x1, SUPPRESS_WON x1; 0 drafts for threads not due;
+in the headless demo, 1 action independently verified, 1 denied with
+a reason, 0 real sends (no send path exists in the code). These are
+counts of what this synthetic run did. They are not an accuracy,
+precision, or time-saved claim, and no such claim is made anywhere in
+this repository: the frozen labels were derived under a superseded
+cadence, so scoring against them would measure divergence, not
+accuracy. Whether to publish a divergence table or re-rule the labels
+is the owner's call, still open.
+
+## Architecture
+
+| Piece | File | Job |
+|---|---|---|
+| Policy | `spine/policy.py` | Deterministic decisions; safety stops before cadence math; judge text enters here |
+| Drafts | `spine/drafts.py` | Exact template by default; optional local model, prose only |
+| Four states | `spine/actions.py` | PROPOSED/APPROVED/EXECUTED/VERIFIED, deny-with-reason, timeout auto-deny |
+| Sandbox stores | `spine/stores.py` | Two local SQLite files; no SMTP or send path at all |
+| Verifier | `spine/verifier.py` | Imports nothing from the agent; opens the stores read-only |
+| Estimate / audit | `spine/estimate.py`, `spine/audit.py` | Labeled line context, named gaps, CSV; audit prices nothing |
+| Intake | `spine/intake.py` | Required facts only; missing or invalid facts refused |
+| Demo + UI | `app.py` | Headless demo, localhost stdlib server, computed counts |
+
+## Honest limits
+
+- Synthetic data only. No real inbox, customer, send, or live judge
+  URL is wired up, and no video is in this repository.
+- Judge text is matched by explicit keyword rules, not a language
+  model: a paraphrase outside the phrase list in `spine/policy.py`
+  can be misrouted. The rules are readable on purpose.
+- The estimate is line-only context, -40.4% against a single
+  anonymized all-in anchor, with every omission named. It is not a
+  customer total, a retail price, or a full estimate engine (no
+  LF/EA geometry, waste, tax, or O&P).
+- Draft template wording is pending the owner's final approval, and
+  touch-4 offer terms are blank. Nothing here is sent.
+- One in-memory demo state per server process, localhost only; this
+  is a proof spine, not a multi-user product.
 
 The deterministic rule engine is the decision authority. A small local
 model is optional and prose-only: set `SPINE_OLLAMA_MODEL=qwen2.5:0.5b`
@@ -86,3 +160,7 @@ python3 app.py serve                       # web UI, http://127.0.0.1:8788
 The server binds localhost only. Execution writes local sandbox SQLite
 stores (`SPINE_DATA_DIR`, default `.sandbox/`); there is no real send
 path in the code at all.
+Routes: `/` (UI), `/health`,
+`/estimate.csv` (download); POST `/act`, `/judge`, `/intake`,
+`/reset`, each redirecting back to the page so a refresh never
+resubmits. Unknown routes 404; forms over 16 KB get 413.

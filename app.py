@@ -9,12 +9,16 @@ local SQLite sandbox stores, and verification reads them back directly.
 """
 import html
 import os
+import sqlite3
 import sys
 import tempfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs
+import threading
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
-from spine.actions import deny_with_reason, propose
+from spine.actions import DENIED, VERIFIED, deny_with_reason, propose
 from spine.data import synthetic_inbox
 from spine.estimate import estimate_s1
 from spine.policy import decide, judge_thread
@@ -22,10 +26,30 @@ from spine.stores import Sandbox
 from spine.audit import audit_s2, estimate_csv
 from spine.intake import qualify
 
+USAGE = ("usage: python3 app.py demo            headless end-to-end pass\n"
+         "       python3 app.py serve [port]    web UI on 127.0.0.1 "
+         "(default 8788)\n"
+         "       python3 -m unittest discover -s tests -v")
+MAX_FORM_BYTES = 16384
+# Only the moves the four-state machine actually allows from each state.
+VERBS = {"PROPOSED": (("approve", "Approve exact wording"),
+                      ("deny", "Deny"),
+                      ("deny_reason", "Deny with reason (type it first)")),
+         "APPROVED": (("execute", "Execute in sandbox"),),
+         "EXECUTED": (("verify", "Verify by independent read-back"),)}
+JUDGE_SAMPLES = (
+    ("Stop-contacting", "Please stop contacting us, we picked another contractor", "open", False),
+    ("Replied already", "Thanks, when can you start the roof?", "open", True),
+    ("Spam", "Cheap SEO backlinks for your site", "open", False),
+    ("Brand-new lead", "Roof estimate question", "new", False),
+    ("Do not contact", "Do not contact me about the roof again", "open", False),
+)
+
 
 class Demo:
-    def __init__(self, directory):
+    def __init__(self, directory, deterministic_ids=False, _base=None):
         self.sandbox = Sandbox(directory)
+        self._base = Path(_base) if _base else self.sandbox.dir
         self.inbox = synthetic_inbox()
         self.actions = {}
         self.judge_result = None
@@ -35,50 +59,114 @@ class Demo:
             self.sandbox.seed_job(t.id, t.status, t.touches_sent)
         for tid in ("S-1", "S-4"):  # queue: one to approve, one to deny
             t = next(x for x in self.inbox if x.id == tid)
-            a = propose(t, decide(t))
+            # Fixed ids only for the headless demo, which always runs in a
+            # fresh sandbox, so its output is byte-identical between runs.
+            # The server keeps random ids: its sandbox persists, and a
+            # reused id would collide with a row already in mail.db.
+            a = propose(t, decide(t),
+                        action_id=f"A-DEMO-{tid}" if deterministic_ids else None)
             self.actions[a.id] = a
 
+    def reset(self):
+        """Fresh sandbox + fresh queue, so a judge can start over in-page."""
+        self._base.mkdir(parents=True, exist_ok=True)
+        fresh = tempfile.mkdtemp(prefix="run-", dir=self._base)
+        self.__init__(fresh, _base=self._base)  # stays inside the sandbox dir
+
+    def refresh_timeouts(self):
+        for a in self.actions.values():
+            a.check_timeout()  # an unanswered approval is never a pending yes
+
     def act(self, action_id, verb, reason=""):
+        self.refresh_timeouts()
+        if action_id not in self.actions:
+            raise ValueError("unknown action -- it may predate a reset; "
+                             "use the queue below")
         a = self.actions[action_id]
         if verb == "approve":
             a.approve()
         elif verb == "deny":
             a.deny()
         elif verb == "deny_reason":
+            if not reason.strip():
+                raise ValueError("type a denial reason first -- the agent "
+                                 "will not invent one for you")
             t = next((x for x in self.inbox if x.id == a.thread_id), None)
             offer = decide(t).offer_applies if t else a.touch >= 4
-            c = deny_with_reason(a, reason or "too long", offer=offer)
+            c = deny_with_reason(a, reason, offer=offer)
             self.actions[c.id] = c
         elif verb == "execute":
             a.execute(self.sandbox)
         elif verb == "verify":
             a.verify(self.sandbox)
         else:
-            raise ValueError(verb)
+            raise ValueError(f"unknown action {verb!r}")
+
+
+def verified_counts(d: Demo) -> dict:
+    """Counts computed from this run, and only counts.
+
+    No accuracy: the frozen labels were rule-derived under a superseded
+    cadence, so a score against them would be divergence, not accuracy
+    (see README). Nothing here is typed in by hand.
+    """
+    outcomes = {t.id: decide(t).outcome for t in d.inbox}
+    return {
+        "synthetic_threads": len(d.inbox),
+        "outcomes": dict(sorted(Counter(outcomes.values()).items())),
+        "follow_up_due": sum(o == "FOLLOW_UP_DUE" for o in outcomes.values()),
+        "drafts_in_queue": len(d.actions),
+        "drafts_for_threads_not_due": sum(
+            outcomes.get(a.thread_id) != "FOLLOW_UP_DUE"
+            for a in d.actions.values()),
+        "independently_verified": sum(a.state == VERIFIED
+                                      for a in d.actions.values()),
+        "denied": sum(a.state == DENIED for a in d.actions.values()),
+        "real_sends": 0,  # structural: no send path exists in the code
+    }
+
+
+def _counts_text(d: Demo) -> str:
+    c = verified_counts(d)
+    return (f"{c['synthetic_threads']} synthetic threads -> "
+            + ", ".join(f"{k} x{v}" for k, v in c["outcomes"].items())
+            + f". Drafts in queue: {c['drafts_in_queue']} "
+              f"({c['drafts_for_threads_not_due']} for threads not due). "
+              f"Independently verified: {c['independently_verified']}. "
+              f"Denied: {c['denied']}. Real sends: {c['real_sends']} "
+              "(no send path exists). Counts only -- no accuracy number "
+              "is claimed; see README.")
 
 
 def run_demo(directory=None):
-    d = Demo(directory or tempfile.mkdtemp(prefix="spine-sandbox-"))
-    out = ["== Synthetic inbox: decision + rule (S-3 honest failure first) =="]
+    if directory:  # a fresh run dir every time: never reuse a mail.db
+        Path(directory).mkdir(parents=True, exist_ok=True)
+        directory = tempfile.mkdtemp(prefix="demo-", dir=directory)
+    d = Demo(directory or tempfile.mkdtemp(prefix="spine-sandbox-"),
+             deterministic_ids=True)
+    out = ["== Synthetic inbox: decision + rule (S-3 honest failure first) ==\n"
+           "   (the customer already replied, so automation must stop)"]
     for t in d.inbox:
         dec = decide(t)
         out.append(f"{t.id} [{t.status}] {dec.outcome}: {dec.rule}")
     s1 = next(a for a in d.actions.values() if a.thread_id == "S-1")
-    out += ["", f"== S-1 exact draft ({s1.state}, {s1.draft_source}) ==", s1.body]
+    out += ["", f"== S-1 exact draft ({s1.state}, {s1.draft_source}) ==\n"
+            "   (template wording is pending the owner's final approval; "
+            "nothing here is sent)", s1.body]
     s1.approve(); s1.execute(d.sandbox); result = s1.verify(d.sandbox)
     out += ["", f"S-1 trail: {' -> '.join(s1.history)}",
             f"Independent read-back: ok={result['ok']} ({result['reason']})",
             f"  mail store row: {result['mail']}",
             f"  job store row:  {result['job']}"]
     s4 = next(a for a in d.actions.values() if a.thread_id == "S-4")
-    corrected = deny_with_reason(s4, "too long -- make it short", offer=True)
+    corrected = deny_with_reason(s4, "too long -- make it short", offer=True,
+                                 action_id="A-DEMO-S-4-CORRECTED")
+    d.actions[corrected.id] = corrected
     out += ["", f"S-4 {s4.state} with reason {s4.denial_reason!r}; corrected "
             f"draft re-enters at {corrected.state} (parent {corrected.parent_id}):",
-            corrected.body]
-    for text, kw in [("Please stop contacting us, we picked another contractor", {}),
-                     ("Cheap SEO backlinks for your site", {}),
-                     ("Roof estimate question", {"status": "new"})]:
-        dec = decide(judge_thread(text, **kw))
+            corrected.body, "", "== Judge-supplied input, same rules =="]
+    for _label, text, status, replied in JUDGE_SAMPLES:
+        dec = decide(judge_thread(text, status=status, customer_replied=replied))
         out.append(f"Judge input {text!r} -> {dec.outcome}: {dec.rule}")
     e = estimate_s1()
     out += ["", f"== Estimate CONTEXT, {e['lead']} ==", e["basis"]]
@@ -89,114 +177,234 @@ def run_demo(directory=None):
             "  Excluded: " + "; ".join(e["excluded"]),
             "  Gaps: " + "; ".join(e["gaps"]),
             "", "== Intake qualification (synthetic, missing facts refused) ==",
-            str(qualify({"roof_type":"architectural shingles","claim_or_retail":"retail"})),
-            str(qualify({"roof_type":"architectural shingles","squares":"32","layers":"1","claim_or_retail":"retail","solar":"no","timeline":"spring"})),
+            str(qualify({"roof_type": "architectural shingles", "claim_or_retail": "retail"})),
+            str(qualify({"roof_type": "architectural shingles", "squares": "banana",
+                         "layers": "1", "claim_or_retail": "retail", "solar": "no",
+                         "timeline": "spring"})),
+            str(qualify({"roof_type": "architectural shingles", "squares": "32", "layers": "1", "claim_or_retail": "retail", "solar": "no", "timeline": "spring"})),
             "", f"== Insurance audit context, {audit_s2()['lead']} =="]
-    out += ["  FLAG: "+f for f in audit_s2()["flags"]] + ["  "+audit_s2()["destination"],
+    out += ["  FLAG: " + f for f in audit_s2()["flags"]] + ["  " + audit_s2()["destination"],
             "", "== Estimate CSV context ==", estimate_csv(e).rstrip(),
+            "", "== Verified counts (computed from this run) ==", _counts_text(d),
             "", "Sandbox only: nothing was sent to any real customer."]
     return "\n".join(out)
 
 
 def page(d: Demo) -> str:
+    d.refresh_timeouts()
     e = html.escape
     rows = "".join(
         f"<tr><td>{e(t.id)}</td><td>{e(t.summary)}</td><td><b>{e(decide(t).outcome)}"
         f"</b><br>{e(decide(t).rule)}</td></tr>" for t in d.inbox)
     cards = ""
     for a in d.actions.values():
-        buttons = "".join(
-            f'<button name="verb" value="{v}">{v}</button> '
-            for v in ("approve", "execute", "verify", "deny", "deny_reason"))
+        verbs = VERBS.get(a.state, ())
+        buttons = "".join(f'<button name="verb" value="{v}">{e(label)}</button> '
+                          for v, label in verbs)
+        reason = ('<input name="reason" placeholder="denial reason, e.g. too long"> '
+                  if a.state == "PROPOSED" else "")
+        form = (f'<form method="post" action="/act"><input type="hidden" name="id" '
+                f'value="{e(a.id)}">{reason}{buttons}</form>' if verbs else
+                "<p><i>Terminal state -- no further moves. Reset below to run it again.</i></p>")
         ver = (f"<p>Read-back: ok={a.verification['ok']} -- "
                f"{e(str(a.verification['reason']))}<br>mail: {e(str(a.verification['mail']))}"
                f"<br>job: {e(str(a.verification['job']))}</p>") if a.verification else ""
         cards += (f"<section><h3>{e(a.thread_id)} touch {a.touch} -- {e(a.state)}</h3>"
                   f"<p>Trail: {e(' -> '.join(a.history))}"
                   f"{'<br>Denial reason: ' + e(a.denial_reason) if a.denial_reason else ''}</p>"
-                  f"<pre>{e(a.body)}</pre>{ver}"
-                  f'<form method="post" action="/act"><input type="hidden" name="id" '
-                  f'value="{e(a.id)}"><input name="reason" placeholder="deny reason">'
-                  f"{buttons}</form></section>")
+                  f"<pre>{e(a.body)}</pre>{ver}{form}</section>")
     est = estimate_s1()
     lines = "".join(f"<li>{e(l['item'])}: {l['qty']} {l['unit']} x ${l['unit_price']} "
                     f"= ${l['amount']:,}</li>" for l in est["lines"])
+    samples = "".join(
+        f'<form method="post" action="/judge" style="display:inline">'
+        f'<input type="hidden" name="text" value="{e(text)}">'
+        f'<input type="hidden" name="status" value="{e(status)}">'
+        f'{"<input type=hidden name=replied value=on>" if replied else ""}'
+        f'<button>{e(label)}</button></form> '
+        for label, text, status, replied in JUDGE_SAMPLES)
     judge = ""
     if d.judge_result:
         text, dec = d.judge_result
         judge = (f"<p>Judge input: {e(text)}<br><b>{e(dec.outcome)}</b> -- "
                  f"{e(dec.rule)}</p>")
     return f"""<!doctype html><meta charset=utf-8><title>MOC agent spine</title>
-<style>body{{font-family:system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem}}
+<style>body{{font-family:system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem;line-height:1.45}}
 table{{border-collapse:collapse}}td{{border:1px solid #999;padding:.4rem;vertical-align:top}}
-section{{border:1px solid #999;padding:1rem;margin:1rem 0}}pre{{white-space:pre-wrap}}</style>
+section{{border:1px solid #999;padding:1rem;margin:1rem 0}}pre{{white-space:pre-wrap}}
+.err{{border:2px solid #b00;padding:.6rem}} label{{display:block;margin:.3rem 0}}</style>
 <h1>Inbox-to-job follow-up -- four-state proof</h1>
-{"<p><b>" + e(d.error) + "</b></p>" if d.error else ""}
-<p>Synthetic sandbox only. Nothing sends to a real customer. Rules decide;
-an optional small local model may only rephrase prose.</p>
-<h2>Inbox (S-3 suppression first)</h2><table>{rows}</table>
-<h2>Approval queue</h2>{cards}
-<h2>Judge-supplied case</h2>{judge}
-<form method="post" action="/judge"><input name="text" size="60" required>
-<select name="status"><option>open</option><option>new</option><option>won</option>
-<option>lost</option></select><label><input type="checkbox" name="replied"> customer replied</label>
+{f'<p class="err"><b>{e(d.error)}</b></p>' if d.error else ""}
+<p>Synthetic sandbox only. Nothing sends to a real customer -- there is no send
+path in the code. Rules decide; an optional small local model may only rephrase
+prose. Draft template wording is pending the owner's final approval.</p>
+<h2>The 3-minute tour</h2><ol>
+<li><a href="#inbox">Inbox</a>: read S-3 first. The customer replied 2h ago, so
+suppression stops automation even though a follow-up was due.</li>
+<li><a href="#queue">Approval queue</a>: approve S-1's exact wording, execute it
+in the sandbox, then verify. "Done" appears only after a separate read-only
+step reads the receiving SQLite stores back.</li>
+<li>Deny S-4 <i>with a reason</i> (try "too long"): the corrected draft re-enters
+at PROPOSED, never pre-approved.</li>
+<li><a href="#judge">Judge case</a>: one click per sample, or type your own.</li>
+<li><a href="#estimate">Estimate context</a>: every line traced, the -40.4% gap
+against the all-in anchor flagged, nothing invented to close it.</li></ol>
+<form method="post" action="/reset"><button>Reset the demo (fresh sandbox)</button></form>
+<p><b>Verified counts, computed from this run:</b> {e(_counts_text(d))}</p>
+<h2 id="inbox">Inbox (S-3 suppression first)</h2><table>{rows}</table>
+<h2 id="queue">Approval queue</h2>
+<p>Only the moves the state machine allows are offered. An approval left
+unanswered auto-denies on timeout -- never a pending yes.</p>{cards}
+<h2 id="judge">Judge-supplied case</h2>{judge}
+<p>Samples: {samples}</p>
+<form method="post" action="/judge"><label>Your own message
+<input name="text" size="60" maxlength="500" required
+placeholder="e.g. Stop texting me, we hired another roofer"></label>
+<label>Status <select name="status"><option>open</option><option>new</option><option>won</option>
+<option>lost</option></select></label>
+<label><input type="checkbox" name="replied"> customer replied</label>
 <button>Run through the real rules</button></form>
-<h2>Estimate context -- {e(est['lead'])}</h2><p>{e(est['basis'])}</p><ul>{lines}</ul>
+<p><i>Honest limit: judge text is matched by explicit keyword rules, not by a
+language model, so a paraphrase outside the phrase list can be misrouted to a
+human-labelled outcome. The rules and their phrases are in spine/policy.py.</i></p>
+<h2 id="estimate">Estimate context -- {e(est['lead'])}</h2><p>{e(est['basis'])}</p><ul>{lines}</ul>
 <p>Line-only subtotal ${est['subtotal_lines_only']:,} (${est['per_sq']}/SQ).
 {e(est['anchor'])}. {e(est['cross_check'])}</p>
-<p>Excluded: {e('; '.join(est['excluded']))}</p><p>Gaps: {e('; '.join(est['gaps']))}</p><pre>{e(estimate_csv(est))}</pre>
+<p>Excluded: {e('; '.join(est['excluded']))}</p><p>Gaps: {e('; '.join(est['gaps']))}</p>
+<p><a href="/estimate.csv">Download this estimate context as CSV</a>
+(non-binding context for a licensed estimating seat; no PDF, no .ESX claim).</p>
+<pre>{e(estimate_csv(est))}</pre>
 <h2>Insurance audit context</h2><p>{e(audit_s2()['lead'])}</p>
-<ul>{''.join('<li>'+e(f)+'</li>' for f in audit_s2()['flags'])}</ul><p>{e(audit_s2()['destination'])}</p>
-<h2>Synthetic intake / qualification</h2>
-{f"<p><b>{e(d.intake_result['status'])}</b> -- {e(d.intake_result['rule'])}<br>Owed: {e(', '.join(d.intake_result['questions_owed']) or 'none')}</p>" if d.intake_result else ""}
+<ul>{''.join('<li>' + e(f) + '</li>' for f in audit_s2()['flags'])}</ul><p>{e(audit_s2()['destination'])}</p>
+<h2 id="intake">Synthetic intake / qualification</h2>
+<p>Leave a field blank, or type nonsense like squares = banana: it refuses and
+names what it still needs. Example that qualifies: architectural shingles, 32,
+1, retail, no, spring. Names and addresses are not accepted at all.</p>
+{f"<p><b>{e(d.intake_result['status'])}</b> -- {e(d.intake_result['rule'])}<br>Owed: {e('; '.join(d.intake_result['questions_owed']) or 'none')}</p>" if d.intake_result else ""}
 <form method="post" action="/intake">
-<input name="roof_type" placeholder="roof type"> <input name="squares" placeholder="squares">
-<input name="layers" placeholder="layers"> <input name="claim_or_retail" placeholder="claim or retail">
-<input name="solar" placeholder="solar yes/no"> <input name="timeline" placeholder="timeline">
+<label>Roof type <input name="roof_type" placeholder="architectural shingles"></label>
+<label>Squares <input name="squares" placeholder="32"></label>
+<label>Layers <input name="layers" placeholder="1"></label>
+<label>Claim or retail <select name="claim_or_retail"><option value="">--</option>
+<option>retail</option><option>claim</option></select></label>
+<label>Solar <select name="solar"><option value="">--</option><option>no</option>
+<option>yes</option></select></label>
+<label>Timeline <input name="timeline" placeholder="spring"></label>
 <button>Qualify</button></form>"""
 
 
-def serve(port=8788):
-    d = Demo(os.environ.get("SPINE_DATA_DIR", ".sandbox"))
+def create_server(port=8788, directory=None):
+    d = Demo(directory or os.environ.get("SPINE_DATA_DIR", ".sandbox"))
+    lock = threading.Lock()  # threaded server, one demo state: serialize it
 
     class H(BaseHTTPRequestHandler):
-        def _send(self, body):
+        def _send(self, body, code=200, ctype="text/html; charset=utf-8", extra=()):
             data = body.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            for k, v in extra:
+                self.send_header(k, v)
             self.end_headers(); self.wfile.write(data)
 
         def do_GET(self):
-            self._send(page(d))
+            with lock:
+                self._get()
+
+        def _get(self):
+            path = urlsplit(self.path).path
+            if path == "/":
+                body = page(d)
+                d.error = None  # a gate refusal is shown once, not forever
+                self._send(body)
+            elif path == "/health":
+                self._send("ok\n", ctype="text/plain; charset=utf-8")
+            elif path == "/estimate.csv":
+                self._send(estimate_csv(estimate_s1()),
+                           ctype="text/csv; charset=utf-8",
+                           extra=(("Content-Disposition",
+                                   'attachment; filename="estimate-context.csv"'),))
+            else:
+                self._send("not found\n", 404, "text/plain; charset=utf-8")
 
         def do_POST(self):
-            form = {k: v[0] for k, v in parse_qs(
-                self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()).items()}
-            d.error = None
+            with lock:
+                self._post()
+
+        def _post(self):
+            path = urlsplit(self.path).path
+            if path not in {"/act", "/judge", "/intake", "/reset"}:
+                self._send("not found\n", 404, "text/plain; charset=utf-8"); return
             try:
-                if self.path == "/act":
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self._send("bad Content-Length\n", 400, "text/plain; charset=utf-8"); return
+            if length < 0 or length > MAX_FORM_BYTES:
+                self._send("form too large\n", 413, "text/plain; charset=utf-8"); return
+            try:
+                raw = self.rfile.read(length).decode("utf-8")
+            except UnicodeDecodeError:
+                self._send("form is not UTF-8\n", 400, "text/plain; charset=utf-8"); return
+            form = {k: v[0] for k, v in parse_qs(raw).items()}
+            d.error = None
+            anchor = {"/act": "#queue", "/judge": "#judge",
+                      "/intake": "#intake", "/reset": ""}[path]
+            try:
+                if path == "/reset":
+                    d.reset()
+                elif path == "/act":
+                    if not form.get("id") or not form.get("verb"):
+                        raise ValueError("missing action id or verb")
                     d.act(form["id"], form["verb"], form.get("reason", ""))
-                elif self.path == "/judge":
-                    t = judge_thread(form.get("text", "")[:500],
-                                     status=form.get("status", "open"),
+                elif path == "/judge":
+                    text = form.get("text", "").strip()[:500]
+                    if not text:
+                        raise ValueError("type a message first, or use a sample")
+                    t = judge_thread(text, status=form.get("status", "open"),
                                      customer_replied="replied" in form)
                     d.judge_result = (t.message, decide(t))
-                elif self.path == "/intake":
+                else:
                     d.intake_result = qualify(form)
-            except (KeyError, ValueError) as exc:  # gate errors shown, not hidden
+            except (ValueError, sqlite3.Error) as exc:  # shown, not hidden
                 d.error = f"Gate refused: {exc}"
-            self._send(page(d))
+            # Post/redirect/get: refreshing the result never resubmits it.
+            self.send_response(303)
+            self.send_header("Location", "/" + anchor)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def log_message(self, *a):
             pass
 
-    print(f"http://127.0.0.1:{port}  (localhost only)")
-    HTTPServer(("127.0.0.1", port), H).serve_forever()
+    return ThreadingHTTPServer(("127.0.0.1", port), H), d
+
+
+def serve(port=8788):
+    server, _d = create_server(port)
+    print(f"http://127.0.0.1:{port}  (localhost only; Ctrl-C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help", "help"}:
+        print(USAGE); return 0
+    if argv[0] == "demo" and len(argv) == 1:
+        print(run_demo(os.environ.get("SPINE_DATA_DIR"))); return 0
+    if argv[0] == "serve" and len(argv) <= 2:
+        try:
+            port = int(argv[1]) if len(argv) == 2 else 8788
+        except ValueError:
+            port = -1
+        if not 1 <= port <= 65535:
+            print(f"port must be 1-65535\n{USAGE}", file=sys.stderr); return 2
+        serve(port); return 0
+    print(USAGE, file=sys.stderr); return 2
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "serve":
-        serve(int(sys.argv[2]) if len(sys.argv) > 2 else 8788)
-    else:
-        print(run_demo(os.environ.get("SPINE_DATA_DIR")))
+    raise SystemExit(main(sys.argv[1:]))

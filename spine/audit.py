@@ -4,6 +4,10 @@ Flags classic misses as named gaps. It prices nothing: solar detach/reset
 has no public price in the basis, steep/high needs geometry, and component
 counts are seen-only. A gap is named, never absorbed into a total.
 """
+import csv
+import io
+
+
 def audit_s2() -> dict:
     return {
         "lead": "S-2 (synthetic: hail claim, carrier estimate exists, solar present, steep sections flagged)",
@@ -18,10 +22,15 @@ def audit_s2() -> dict:
         "priced": False,
     }
 
+
 def estimate_csv(est: dict) -> str:
-    rows = ["item,qty,unit,unit_price,amount,basis"]
+    """Proper CSV (quoted by the csv module, not by hand)."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(["item", "qty", "unit", "unit_price", "amount", "basis"])
     for l in est["lines"]:
-        rows.append(f"{l['item']},{l['qty']},{l['unit']},{l['unit_price']},{l['amount']},"
-                    f"\"{est['basis']}\"")
-    rows.append(f"LINE-ONLY SUBTOTAL (gaps named in UI),,,,{est['subtotal_lines_only']},non-binding context")
-    return "\n".join(rows) + "\n"
+        w.writerow([l["item"], l["qty"], l["unit"], l["unit_price"],
+                    l["amount"], est["basis"]])
+    w.writerow(["LINE-ONLY SUBTOTAL (gaps named in UI)", "", "", "",
+                est["subtotal_lines_only"], "non-binding context"])
+    return buf.getvalue()

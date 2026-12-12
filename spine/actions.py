@@ -77,15 +77,16 @@ class Action:
         return result  # failure: action stays EXECUTED, its true state
 
 
-def propose(thread, decision, timeout_seconds=86400):
+def propose(thread, decision, timeout_seconds=86400, action_id=None):
     if decision.outcome != "FOLLOW_UP_DUE":
         raise ValueError(f"no draft for {decision.outcome}: the gate holds")
     body, source = make_draft(thread.id, decision.next_touch, decision.offer_applies)
+    extra = {"id": action_id} if action_id else {}
     return Action(thread.id, decision.next_touch, body, source,
-                  timeout_seconds=timeout_seconds)
+                  timeout_seconds=timeout_seconds, **extra)
 
 
-def deny_with_reason(action, reason, offer=False):
+def deny_with_reason(action, reason, offer=False, action_id=None):
     """Deny, return the reason to the proposer, re-enter corrected."""
     if not reason or not reason.strip():
         raise ValueError("deny-with-reason needs a reason")
@@ -94,6 +95,7 @@ def deny_with_reason(action, reason, offer=False):
     body, source = make_draft(action.thread_id, action.touch, offer, short=short)
     if body == action.body:  # a correction must visibly change something
         body, source = make_draft(action.thread_id, action.touch, offer, short=True)
+    extra = {"id": action_id} if action_id else {}
     corrected = Action(action.thread_id, action.touch, body, source,
-                       parent_id=action.id)
+                       parent_id=action.id, **extra)
     return corrected

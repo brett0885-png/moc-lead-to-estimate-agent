@@ -99,9 +99,14 @@ def judge_thread(text: str, status: str = "open", hours: float = 30.0,
     enters the synthetic sandbox; there is no real send path.
     """
     low = " ".join(text.lower().split())
-    dnc = "do not contact" in low or "dnc" in low.split()
-    stop = ("stop contacting" in low or "stop calling" in low
-            or "picked another" in low or "chose another" in low)
+    dnc = ("do not contact" in low or "don't contact" in low
+           or "dnc" in low.split() or "unsubscribe" in low
+           or "remove me" in low)
+    stop = any(p in low for p in (
+        "stop contacting", "stop calling", "stop texting", "stop emailing",
+        "stop messaging", "leave me alone", "picked another",
+        "chose another", "hired another", "hired someone else",
+        "went with another", "already hired"))
     if any(w in low for w in _SPAM_WORDS) or not any(w in low for w in _ROOF_WORDS):
         scope = "out_of_scope"
     elif status == "new":
