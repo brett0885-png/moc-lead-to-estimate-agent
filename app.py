@@ -22,6 +22,7 @@ from spine.actions import DENIED, VERIFIED, deny_with_reason, propose
 from spine.data import synthetic_inbox
 from spine.estimate import estimate_s1
 from spine.policy import decide, judge_thread
+from spine.reader import keyword_read
 from spine.stores import Sandbox
 from spine.audit import audit_s2, estimate_csv
 from spine.intake import qualify
@@ -37,12 +38,15 @@ VERBS = {"PROPOSED": (("approve", "Approve exact wording"),
                       ("deny_reason", "Deny with reason (type it first)")),
          "APPROVED": (("execute", "Execute in sandbox"),),
          "EXECUTED": (("verify", "Verify by independent read-back"),)}
+# (label, text, status, mode). Text is the customer's latest message
+# unless the sample explicitly simulates no reply.
 JUDGE_SAMPLES = (
-    ("Stop-contacting", "Please stop contacting us, we picked another contractor", "open", False),
-    ("Replied already", "Thanks, when can you start the roof?", "open", True),
-    ("Spam", "Cheap SEO backlinks for your site", "open", False),
-    ("Brand-new lead", "Roof estimate question", "new", False),
-    ("Do not contact", "Do not contact me about the roof again", "open", False),
+    ("Stop-contacting", "Please stop contacting us, we picked another contractor", "open", "message"),
+    ("Replied already", "Thanks, when can you start the roof?", "open", "message"),
+    ("Went with someone else", "We went with someone else for the roof", "open", "message"),
+    ("Spam", "Cheap SEO backlinks for your site", "open", "message"),
+    ("Brand-new lead", "Roof estimate question", "new", "message"),
+    ("Do not contact", "Do not contact me about the roof again", "open", "message"),
 )
 
 
@@ -165,9 +169,13 @@ def run_demo(directory=None):
     out += ["", f"S-4 {s4.state} with reason {s4.denial_reason!r}; corrected "
             f"draft re-enters at {corrected.state} (parent {corrected.parent_id}):",
             corrected.body, "", "== Judge-supplied input, same rules =="]
-    for _label, text, status, replied in JUDGE_SAMPLES:
-        dec = decide(judge_thread(text, status=status, customer_replied=replied))
-        out.append(f"Judge input {text!r} -> {dec.outcome}: {dec.rule}")
+    for _label, text, status, mode in JUDGE_SAMPLES:
+        reading = keyword_read(text) if mode == "message" else None
+        dec = decide(judge_thread(text, status=status, mode=mode,
+                                  reading=reading))
+        read = (f"read as {reading.intent} (evidence {reading.evidence!r}, "
+                f"{reading.source}) -> " if reading else "")
+        out.append(f"Judge input {text!r} {read}{dec.outcome}: {dec.rule}")
     e = estimate_s1()
     out += ["", f"== Estimate CONTEXT, {e['lead']} ==", e["basis"]]
     out += [f"  {l['item']}: {l['qty']} {l['unit']} x ${l['unit_price']} = ${l['amount']:,}"
@@ -220,13 +228,18 @@ def page(d: Demo) -> str:
         f'<form method="post" action="/judge" style="display:inline">'
         f'<input type="hidden" name="text" value="{e(text)}">'
         f'<input type="hidden" name="status" value="{e(status)}">'
-        f'{"<input type=hidden name=replied value=on>" if replied else ""}'
+        f'<input type="hidden" name="mode" value="{e(mode)}">'
         f'<button>{e(label)}</button></form> '
-        for label, text, status, replied in JUDGE_SAMPLES)
+        for label, text, status, mode in JUDGE_SAMPLES)
     judge = ""
     if d.judge_result:
-        text, dec = d.judge_result
-        judge = (f"<p>Judge input: {e(text)}<br><b>{e(dec.outcome)}</b> -- "
+        text, dec, reading = (*d.judge_result, None)[:3]
+        read = ""
+        if reading is not None:
+            read = (f"<br>Read as <b>{e(reading.intent)}</b> -- evidence "
+                    f"&quot;{e(reading.evidence)}&quot; ({e(reading.source)})"
+                    + (f"<br>{e(reading.note)}" if reading.note else ""))
+        judge = (f"<p>Judge input: {e(text)}{read}<br><b>{e(dec.outcome)}</b> -- "
                  f"{e(dec.rule)}</p>")
     return f"""<!doctype html><meta charset=utf-8><title>MOC agent spine</title>
 <style>body{{font-family:system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem;line-height:1.45}}
@@ -257,16 +270,22 @@ against the all-in anchor flagged, nothing invented to close it.</li></ol>
 unanswered auto-denies on timeout -- never a pending yes.</p>{cards}
 <h2 id="judge">Judge-supplied case</h2>{judge}
 <p>Samples: {samples}</p>
-<form method="post" action="/judge"><label>Your own message
-<input name="text" size="60" maxlength="500" required
-placeholder="e.g. Stop texting me, we hired another roofer"></label>
-<label>Status <select name="status"><option>open</option><option>new</option><option>won</option>
+<form method="post" action="/judge">
+<label><input type="radio" name="mode" value="message" checked>
+This is the customer's latest message</label>
+<label><input type="radio" name="mode" value="no_reply">
+Simulate: no reply yet, 30h since our last touch</label>
+<label>Customer message
+<input name="text" size="60" maxlength="500"
+placeholder="e.g. Yes please come look at the roof Tuesday, thanks"></label>
+<label>Status (message only) <select name="status"><option>open</option><option>new</option><option>won</option>
 <option>lost</option></select></label>
-<label><input type="checkbox" name="replied"> customer replied</label>
 <button>Run through the real rules</button></form>
-<p><i>Honest limit: judge text is matched by explicit keyword rules, not by a
-language model, so a paraphrase outside the phrase list can be misrouted to a
-human-labelled outcome. The rules and their phrases are in spine/policy.py.</i></p>
+<p><i>Typed text is a customer message by default, so it can never come back
+"no customer reply": every reading of a real message stops automation or
+routes to a human. Only the explicit no-reply simulation can be due a
+follow-up. The keyword phrases are in spine/reader.py; the rules that decide
+are in spine/policy.py.</i></p>
 <h2 id="estimate">Estimate context -- {e(est['lead'])}</h2><p>{e(est['basis'])}</p><ul>{lines}</ul>
 <p>Line-only subtotal ${est['subtotal_lines_only']:,} (${est['per_sq']}/SQ).
 {e(est['anchor'])}. {e(est['cross_check'])}</p>
@@ -360,11 +379,17 @@ def create_server(port=8788, directory=None):
                     d.act(form["id"], form["verb"], form.get("reason", ""))
                 elif path == "/judge":
                     text = form.get("text", "").strip()[:500]
-                    if not text:
-                        raise ValueError("type a message first, or use a sample")
+                    mode = ("no_reply" if form.get("mode") == "no_reply"
+                            else "message")
+                    if mode == "message" and not text:
+                        raise ValueError("type the customer's message first, "
+                                         "or use a sample")
+                    reading = keyword_read(text) if mode == "message" else None
                     t = judge_thread(text, status=form.get("status", "open"),
-                                     customer_replied="replied" in form)
-                    d.judge_result = (t.message, decide(t))
+                                     mode=mode, reading=reading)
+                    shown = t.message or ("(no reply yet, 30h since our "
+                                          "last touch)")
+                    d.judge_result = (shown, decide(t), reading)
                 else:
                     d.intake_result = qualify(form)
             except (ValueError, sqlite3.Error) as exc:  # shown, not hidden

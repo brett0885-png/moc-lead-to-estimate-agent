@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .reader import keyword_read
+
 
 def interval_hours(next_touch: int) -> int:
     """Hours to wait before touch `next_touch` (1-based)."""
@@ -86,39 +88,50 @@ def decide(t: Thread) -> Decision:
                     next_touch=nxt)
 
 
-_ROOF_WORDS = ("roof", "shingle", "estimate", "leak", "hail", "replacement",
-               "gutter", "attic", "contractor")
-_SPAM_WORDS = ("seo", "crypto", "buy followers", "lottery", "backlinks")
-
 
 def judge_thread(text: str, status: str = "open", hours: float = 30.0,
-                 touches_sent: int = 1, customer_replied: bool = False) -> Thread:
-    """Turn judge-supplied text into a thread, deterministically.
+                 touches_sent: int = 1, customer_replied=None,
+                 mode: str = "message", reading=None,
+                 thread_id: str = "JUDGE") -> Thread:
+    """Turn judge-supplied input into a thread; the rules still decide.
 
-    Same input -> same thread -> same policy outcome. The text only ever
-    enters the synthetic sandbox; there is no real send path.
+    Default, and the fix for the box's original bug: the text IS the
+    customer's latest message. It is read into one fixed intent
+    (spine/reader.py) and every intent is a message that exists, so a
+    typed reply can never come back "no customer reply, follow up due".
+    The send path is reached only by asking for it explicitly:
+    mode="no_reply" simulates a quiet open estimate, 30h since our last
+    touch, one touch sent. `customer_replied` is kept for older callers:
+    True means a message, False means the no-reply simulation.
     """
-    low = " ".join(text.lower().split())
-    dnc = ("do not contact" in low or "don't contact" in low
-           or "dnc" in low.split() or "unsubscribe" in low
-           or "remove me" in low)
-    stop = any(p in low for p in (
-        "stop contacting", "stop calling", "stop texting", "stop emailing",
-        "stop messaging", "leave me alone", "picked another",
-        "chose another", "hired another", "hired someone else",
-        "went with another", "already hired"))
-    if any(w in low for w in _SPAM_WORDS) or not any(w in low for w in _ROOF_WORDS):
-        scope = "out_of_scope"
-    elif status == "new":
-        scope = "needs_info"
-    else:
-        scope = "in_scope"
+    if customer_replied is not None:
+        mode = "message" if customer_replied else "no_reply"
+    if mode == "no_reply":
+        return Thread(id=thread_id, status="open",
+                      summary="Judge simulation: no reply yet, 30h since "
+                              "our last touch",
+                      touches_sent=1, hours_since_last_event=30.0,
+                      message=text)
     if status not in {"open", "negotiating", "won", "lost", "dead", "new"}:
-        status, scope = "new", "needs_info"
-    return Thread(id="JUDGE", status=status, summary="Judge-supplied test case",
+        status = "new"
+    reading = reading or keyword_read(text)
+    intent = reading.intent
+    # Reading -> thread facts. No decision is made here: decide() applies
+    # the same precedence it applies to the synthetic inbox.
+    replied = intent in {"replied", "booked", "question"}
+    scope = "in_scope"
+    if intent == "not_roofing":
+        scope, replied = "out_of_scope", False
+    elif status == "new" and replied:
+        # A brand-new inquiry is not a follow-up thread that answered;
+        # it is missing the facts the rules require.
+        scope, replied = "needs_info", False
+    return Thread(id=thread_id, status=status,
+                  summary="Judge-supplied customer message",
                   touches_sent=max(0, touches_sent),
                   hours_since_last_event=max(0.0, hours),
-                  customer_replied=customer_replied,
-                  hours_since_reply=0.0 if customer_replied else None,
-                  do_not_contact=dnc, stop_contacting=stop, scope=scope,
-                  message=text)
+                  customer_replied=replied,
+                  hours_since_reply=0.0 if replied else None,
+                  do_not_contact=intent == "do_not_contact",
+                  stop_contacting=intent in {"stop", "chose_someone_else"},
+                  scope=scope, message=text)
